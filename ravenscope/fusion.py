@@ -1,15 +1,12 @@
-"""Multi-AP fusion and coarse bearing.
+"""Multi-AP, MIMO-differential, and PHY side-channel fusion + coarse bearing.
 
-RuView's README calls out using "your neighbors' routers as free radar
-illuminators." We lean into that: every visible access point is an independent
-illuminator. We fuse their per-link motion energies into one robust room-energy
-value (coherence-weighted, outlier-trimmed), and — when several APs are visible
-— estimate a *coarse* sector for where the motion is strongest.
-
-The bearing is intentionally labelled coarse/experimental: with RSSI and APs at
-unknown physical positions we can only say "more perturbation is showing up on
-this subset of links," mapped to left / center / right style sectors by the
-order APs were discovered. It is a genuine relative cue, not a calibrated angle.
+Combines:
+  - Per-AP / per-antenna RSSI motion energy (strongest reliable illuminator so
+    quiet or stale links cannot dilute a real perturbation)
+  - MIMO spatial differential energy (common-mode AGC/TxPower rejected)
+  - PHY/MAC side-channel turbulence (TX retry bursts + bitrate drops)
+  - Cross-link simultaneous perturbation reinforcement
+  - Static shadow DC presence (baseline shift from empty-room calibration)
 """
 
 from __future__ import annotations
@@ -19,37 +16,52 @@ from typing import Dict, List, Tuple
 from .dsp import LinkStats
 
 
-def fuse_energy(links: Dict[str, LinkStats]) -> Tuple[float, int]:
-    """Fuse per-link motion energy into one room-energy value (~0..1).
+def fuse_energy(
+    links: Dict[str, LinkStats],
+    mimo_energy: float = 0.0,
+    phy_turbulence: float = 0.0,
+) -> Tuple[float, int, float, float]:
+    """Fuse per-link RSSI energy, MIMO differential energy, and PHY turbulence.
 
-    Motion perturbs the link(s) whose path a moving body actually crosses — not
-    every visible access point. Averaging across all links therefore lets quiet
-    or *stale* illuminators drown out the one link that is moving. This bites
-    hardest on macOS, where the connected AP is read live every call but
-    neighbouring APs come from the system scan and only refresh every ~30-60s,
-    so between scans they report zero motion. We instead fuse toward the
-    most-perturbed trustworthy illuminator, so quiet/frozen links can never pull
-    the result down; they still contribute to the radar and to direction.
-
-    Returns (fused_energy in ~0..1, n_reliable_links).
+    Returns (fused_energy in 0..1, n_reliable_links, dc_presence in 0..1, max_dc_shift_db).
     """
     eligible = [s for s in links.values() if s.samples >= 5]
     if not eligible:
-        return 0.0, 0
+        return min(1.0, max(mimo_energy, 0.25 * phy_turbulence)), 0, 0.0, 0.0
 
-    # Prefer coherence-gated links; fall back to any with enough samples.
     pool = [s for s in eligible if s.reliable] or eligible
-    # The strongest reliable illuminator drives detection. A quiet/stale link
-    # has ~0 energy and simply loses the max, so it cannot dilute a real signal.
-    fused = max(s.energy for s in pool)
+    energies = sorted((s.energy for s in pool), reverse=True)
+    peak_link = energies[0]
 
+    # Cross-link simultaneous perturbation reinforcement: when 2+ independent
+    # links move together, confidence is higher than single-link RF jitter.
+    multi_bonus = 0.0
+    if len(energies) >= 2 and energies[1] > 0.12:
+        multi_bonus = min(0.12, 0.25 * energies[1])
+
+    # MIMO differential cancels common-mode AP power/AGC jumps; let it drive
+    # or reinforce detection when it sees a crisp spatial perturbation.
+    base = max(peak_link, mimo_energy * 0.95)
+    if peak_link > 0.08 and mimo_energy > 0.08:
+        base = min(1.0, base + 0.12 * min(peak_link, mimo_energy))
+
+    # PHY side-channel (TX retries / bitrate drops) provides a subtle boost
+    # during deep multipath fades even when integer RSSI barely moves.
+    phy_boost = 0.18 * phy_turbulence
+
+    fused = min(1.0, base + multi_bonus + phy_boost)
     n_reliable = sum(1 for s in links.values() if s.reliable)
-    return fused, n_reliable
+    dc_presence = max((s.dc_presence for s in pool), default=0.0)
+    max_dc_shift = max((s.dc_shift_db for s in pool), default=0.0)
+    return fused, n_reliable, dc_presence, max_dc_shift
 
 
-def sector_energies(links: Dict[str, LinkStats], order: List[str],
-                    sectors: int = 3) -> List[float]:
-    """Split discovered APs into N ordered sectors and sum motion energy in
+def sector_energies(
+    links: Dict[str, LinkStats],
+    order: List[str],
+    sectors: int = 3,
+) -> List[float]:
+    """Split discovered APs into N ordered sectors and average motion energy in
     each. With the default 3 sectors this reads as left / center / right."""
     out = [0.0] * sectors
     counts = [0] * sectors

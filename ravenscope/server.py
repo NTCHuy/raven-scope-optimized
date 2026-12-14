@@ -1,13 +1,13 @@
 """Local web server (stdlib only).
 
-Serves the single-file dashboard and three endpoints:
-  GET /                -> dashboard
-  GET /api/state       -> current snapshot (JSON)
-  GET /api/history     -> recent motion track + events + occupancy heatmap
-  GET /api/stream      -> Server-Sent Events: live snapshots + discrete events
-
-No framework, no websockets — just http.server + SSE so it runs anywhere Python
-runs, on localhost, private to the machine.
+Serves the single-file dashboard and endpoints:
+  GET  /                    -> dashboard
+  GET  /api/state           -> current snapshot (JSON)
+  GET  /api/history         -> recent motion track + events + occupancy heatmap
+  GET  /api/stream          -> Server-Sent Events: live snapshots + discrete events
+  POST /api/recalibrate     -> restart empty-room calibration
+  POST /api/reset-crossings -> reset tripwire crossing counter
+  POST /api/web             -> toggle/set/clear pinned illuminators for custom web
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 import os
 import queue
-import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
@@ -27,10 +26,10 @@ _WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
 
 
 class _Handler(BaseHTTPRequestHandler):
-    engine: SensingEngine = None       # set on the server class
+    engine: SensingEngine = None
     store: Optional[Store] = None
 
-    def log_message(self, *args):       # silence default logging
+    def log_message(self, *args):
         pass
 
     def _send(self, code, body: bytes, ctype="application/json"):
@@ -40,6 +39,20 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _read_json(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 65536:
+            return {}
+        try:
+            raw = self.rfile.read(length)
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -51,6 +64,28 @@ class _Handler(BaseHTTPRequestHandler):
             return self._history()
         if path == "/api/stream":
             return self._stream()
+        self._send(404, b'{"error":"not found"}')
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if path == "/api/recalibrate":
+            self.engine.recalibrate()
+            return self._send(200, b'{"ok":true}')
+        if path == "/api/reset-crossings":
+            self.engine.reset_crossings()
+            return self._send(200, b'{"ok":true}')
+        if path == "/api/web":
+            body = self._read_json()
+            if body.get("clear"):
+                self.engine.clear_selected_links()
+                sel = []
+            elif isinstance(body.get("toggle"), str):
+                sel = self.engine.toggle_link(body["toggle"])
+            elif isinstance(body.get("links"), list):
+                sel = self.engine.set_selected_links([str(x) for x in body["links"]])
+            else:
+                sel = sorted(self.engine.selected_links)
+            return self._send(200, json.dumps({"ok": True, "selected": sel}).encode())
         self._send(404, b'{"error":"not found"}')
 
     def _serve_file(self, name, ctype):
@@ -83,7 +118,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "keep-alive")
         self.end_headers()
 
-        q: "queue.Queue[dict]" = queue.Queue(maxsize=100)
+        q: "queue.Queue[dict]" = queue.Queue(maxsize=120)
 
         def listener(payload: dict):
             try:
@@ -92,7 +127,6 @@ class _Handler(BaseHTTPRequestHandler):
                 pass
 
         self.engine.add_listener(listener)
-        # prime with current state
         try:
             self._sse_write(self.engine.get_snapshot())
         except Exception:

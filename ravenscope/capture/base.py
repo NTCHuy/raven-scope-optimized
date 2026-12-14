@@ -1,27 +1,37 @@
 """Capture backend interface.
 
-A backend's only job: every time `read()` is called, return a `Sample` holding
-the current RSSI (or RSSI-proxy) for every access point it can currently see.
-The engine takes care of timing, DSP, and state.
+A backend's job: every time `read()` is called, return a `Sample` holding
+the current RSSI (or RSSI-proxy) for every access point / antenna chain it can
+see, plus any optional free PHY/MAC side-channel telemetry (MIMO chain RSSI,
+TX retries, packet counters, bitrates, noise floor).
 """
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 
 @dataclass
 class Sample:
     ts: float
     # bssid -> rssi in dBm (negative; closer to 0 = stronger).
-    # For percent-only platforms we convert to a pseudo-dBm so the DSP sees a
-    # consistent scale: dBm ≈ percent/2 - 100.
     links: Dict[str, float] = field(default_factory=dict)
     ssids: Dict[str, str] = field(default_factory=dict)
     primary: Optional[str] = None      # the connected AP's bssid, if known
     unit: str = "dBm"                  # "dBm" or "proxy"
+
+    # Optional rich Linux/nl80211 PHY side-channel telemetry
+    chains: Dict[str, List[float]] = field(default_factory=dict)
+    beacon_rssi: Optional[float] = None
+    rx_packets: Optional[int] = None
+    tx_packets: Optional[int] = None
+    tx_retries: Optional[int] = None
+    tx_failed: Optional[int] = None
+    rx_bitrate: Optional[float] = None  # Mbps
+    tx_bitrate: Optional[float] = None  # Mbps
+    noise_dbm: Optional[float] = None   # channel noise floor in dBm
+    capture_mode: str = ""              # e.g. "nl80211", "iw", "nmcli"
 
     @property
     def n(self) -> int:

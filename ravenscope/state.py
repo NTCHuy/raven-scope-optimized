@@ -1,17 +1,12 @@
-"""Room state machine.
+"""Room state machine with Static Shadow occupancy support.
 
-Turns the continuous fused motion-energy stream into a small set of meaningful,
-stable states with hysteresis and debouncing, so the UI and any automations
-react to real transitions instead of flickering on every sample.
+Turns the continuous fused motion-energy + DC-shadow stream into stable states
+with hysteresis and debouncing:
 
-States:
-  EMPTY   - energy at/near the calibrated floor for a sustained period
-  STILL   - low but non-floor energy: someone present but not moving (sitting)
+  EMPTY   - energy at/near calibrated floor AND no DC shadow shift
+  STILL   - low energy with either micro-motion OR sustained DC shadow shift
   MOTION  - clear movement in the space
   ACTIVE  - vigorous / continuous movement
-
-Thresholds are set relative to the calibrated quiet baseline (energy ~0 when
-still), so the same code adapts to any room after the 30 s calibration.
 """
 
 from __future__ import annotations
@@ -30,12 +25,13 @@ _ORDER = {EMPTY: 0, STILL: 1, MOTION: 2, ACTIVE: 3}
 
 @dataclass
 class StateConfig:
-    still_enter: float = 0.10   # energy above this => at least STILL
-    motion_enter: float = 0.28  # => MOTION
-    active_enter: float = 0.62  # => ACTIVE
-    hysteresis: float = 0.06    # must drop this far below to step down
-    debounce: int = 3           # consecutive samples required to change
-    empty_hold: float = 6.0     # seconds of floor energy before declaring EMPTY
+    still_enter: float = 0.10     # energy above this => at least STILL
+    motion_enter: float = 0.28    # => MOTION
+    active_enter: float = 0.62    # => ACTIVE
+    dc_still_enter: float = 0.45  # DC shadow confidence that holds/enters STILL
+    hysteresis: float = 0.06      # must drop this far below to step down
+    debounce: int = 3             # consecutive samples required to change
+    empty_hold: float = 6.0       # seconds of floor energy before declaring EMPTY
 
 
 class RoomState:
@@ -47,22 +43,27 @@ class RoomState:
         self._pending_count = 0
         self._below_floor_since: Optional[float] = None
 
-    def _target(self, energy: float) -> str:
+    def reset(self, now: Optional[float] = None) -> None:
+        self.state = EMPTY
+        self.since = now or time.time()
+        self._pending = None
+        self._pending_count = 0
+        self._below_floor_since = None
+
+    def _target(self, energy: float, dc_presence: float = 0.0) -> str:
         c = self.cfg
         cur = _ORDER[self.state]
 
-        def lvl(e):
+        def lvl(e: float, dc: float) -> str:
             if e >= c.active_enter:
                 return ACTIVE
             if e >= c.motion_enter:
                 return MOTION
-            if e >= c.still_enter:
+            if e >= c.still_enter or dc >= c.dc_still_enter:
                 return STILL
             return EMPTY
 
-        t = lvl(energy)
-        # Hysteresis: to step DOWN out of a state, require energy below that
-        # state's enter threshold minus the hysteresis band.
+        t = lvl(energy, dc_presence)
         if _ORDER[t] < cur:
             exit_thr = {
                 ACTIVE: c.active_enter - c.hysteresis,
@@ -73,23 +74,27 @@ class RoomState:
             step_down_to = self.state
             for s in (ACTIVE, MOTION, STILL):
                 if _ORDER[s] <= cur and energy < exit_thr[s]:
+                    if s == STILL and dc_presence >= (c.dc_still_enter - 0.12):
+                        break
                     step_down_to = next_lower[s]
             return step_down_to
         return t
 
-    def update(self, energy: float, now: Optional[float] = None
-               ) -> Tuple[str, Optional[str]]:
-        """Feed one fused energy value. Returns (state, transition_event|None)."""
+    def update(
+        self,
+        energy: float,
+        now: Optional[float] = None,
+        dc_presence: float = 0.0,
+    ) -> Tuple[str, Optional[str]]:
+        """Feed one fused energy + DC shadow value. Returns (state, transition|None)."""
         now = now or time.time()
-        target = self._target(energy)
+        target = self._target(energy, dc_presence)
 
-        # EMPTY requires a sustained quiet hold to avoid declaring "empty" the
-        # instant someone pauses.
         if target == EMPTY and self.state != EMPTY:
             if self._below_floor_since is None:
                 self._below_floor_since = now
             if now - self._below_floor_since < self.cfg.empty_hold:
-                target = STILL  # hold occupancy until the quiet period elapses
+                target = STILL
         else:
             self._below_floor_since = None
 
