@@ -84,7 +84,7 @@ class _Handler(BaseHTTPRequestHandler):
             elif isinstance(body.get("links"), list):
                 sel = self.engine.set_selected_links([str(x) for x in body["links"]])
             else:
-                sel = sorted(self.engine.selected_links)
+                sel = self.engine.get_selected_links()
             return self._send(200, json.dumps({"ok": True, "selected": sel}).encode())
         self._send(404, b'{"error":"not found"}')
 

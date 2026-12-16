@@ -28,6 +28,7 @@ from .base import CaptureBackend, Sample
 from .nl80211 import BssReading, NL80211Client, StationReading
 from .ping import _default_gateway
 from .power import PowerSaveGuard, is_root
+from .stimulus import TrafficStimulus
 
 
 def _run(cmd, timeout=4.0) -> str:
@@ -153,7 +154,7 @@ class LinuxBackend(CaptureBackend):
         self._ssid_cache: str = ""
         self._ssid_cache_t: float = 0.0
 
-        self._ping_procs: List[subprocess.Popen] = []
+        self._stimulus: Optional[TrafficStimulus] = None
         self._workers_started: bool = False
 
         self._aux_stop = threading.Event()
@@ -238,48 +239,12 @@ class LinuxBackend(CaptureBackend):
     def _start_keepalive_pool(self) -> None:
         if not self.keepalive_ping or self.probe_hz <= 0:
             return
-        if not shutil.which("ping"):
-            return
         host = self.ping_host or _default_gateway()
         if not host:
             return
-
-        if self.root_active:
-            # Root unlocks sub-200ms ICMP intervals directly (up to 100 Hz)
-            interval_s = max(0.01, 1.0 / self.probe_hz)
-            try:
-                proc = subprocess.Popen(
-                    ["ping", "-i", f"{interval_s:.4f}", "-s", "8", host],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                self._ping_procs.append(proc)
-            except Exception:
-                pass
-            return
-
-        # Non-root Linux iputils caps each ping process at 0.2s (5 Hz).
-        # Stagger up to 4 workers to reach 20 Hz without root.
-        n_workers = min(4, max(1, int(round(self.probe_hz / 5.0))))
-        stagger = 0.2 / n_workers
-
-        def _spawn_staggered():
-            for i in range(n_workers):
-                if self._aux_stop.is_set():
-                    break
-                try:
-                    proc = subprocess.Popen(
-                        ["ping", "-i", "0.2", "-s", "8", host],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    self._ping_procs.append(proc)
-                except Exception:
-                    break
-                if i + 1 < n_workers:
-                    self._aux_stop.wait(stagger)
-
-        threading.Thread(target=_spawn_staggered, daemon=True).start()
+        stim = TrafficStimulus(host=host, rate_hz=self.probe_hz)
+        stim.start()
+        self._stimulus = stim
 
     def _start_aux_worker(self) -> None:
         if not self.scan_neighbors and self._mode != "nl80211":
@@ -328,17 +293,12 @@ class LinuxBackend(CaptureBackend):
 
     def close(self) -> None:
         self._aux_stop.set()
-        for proc in list(self._ping_procs):
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.0)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-        self._ping_procs.clear()
+        if self._stimulus is not None:
+            self._stimulus.stop()
+            self._stimulus = None
+        if self._aux_thread is not None:
+            self._aux_thread.join(timeout=1.0)
+            self._aux_thread = None
         if self._nl is not None:
             self._nl.close()
             self._nl = None

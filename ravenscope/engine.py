@@ -28,7 +28,7 @@ from .dsp import (
     TripwireCrossingDetector,
     classify_activity,
 )
-from .fusion import dominant_sector, fuse_energy, sector_energies
+from .fusion import base_ap_id, dominant_sector, fuse_energy, sector_energies
 from .state import RoomState, StateConfig
 from .store import Store
 
@@ -45,6 +45,7 @@ class Snapshot:
     proximity: str = "steady"
     dwell: float = 0.0
     n_links: int = 0
+    n_aps: int = 0
     n_reliable: int = 0
     selected_count: int = 0
     calibrating: bool = True
@@ -104,6 +105,10 @@ class SensingEngine:
         self.calibrate_seconds = max(0.0, float(calibrate_seconds))
         self.procs: Dict[str, LinkProcessor] = {}
         self.order: List[str] = []
+        self._last_seen: Dict[str, float] = {}
+        self._last_evict: float = 0.0
+        self._last_push: float = 0.0
+        self._push_interval: float = 0.05  # Cap SSE state pushes at ~20 Hz
         self.selected_links: Set[str] = set()
         self.target_filters: List[str] = [
             t.strip().lower() for t in (target_filters or []) if t and t.strip()
@@ -169,6 +174,10 @@ class SensingEngine:
     def set_selected_links(self, bssids: List[str]) -> List[str]:
         with self._lock:
             self.selected_links = {b for b in bssids if b}
+            return sorted(self.selected_links)
+
+    def get_selected_links(self) -> List[str]:
+        with self._lock:
             return sorted(self.selected_links)
 
     def clear_selected_links(self) -> None:
@@ -240,6 +249,7 @@ class SensingEngine:
 
         for bssid, rssi in sample.links.items():
             ssid = sample.ssids.get(bssid, "")
+            self._last_seen[bssid] = sample.ts
             if bssid not in self.procs:
                 self.procs[bssid] = LinkProcessor(bssid, ssid=ssid)
                 self.order.append(bssid)
@@ -256,6 +266,20 @@ class SensingEngine:
 
         with self._lock:
             pinned = set(self.selected_links)
+
+        # Periodically evict transient unseen links to bound memory and SSE size
+        if (sample.ts - self._last_evict) >= 5.0:
+            self._last_evict = sample.ts
+            stale_keys = [
+                b for b in self.procs
+                if b not in pinned and (sample.ts - self._last_seen.get(b, 0.0)) > 60.0
+            ]
+            for b in stale_keys:
+                self.procs.pop(b, None)
+                self._last_seen.pop(b, None)
+            if stale_keys:
+                stale_set = set(stale_keys)
+                self.order = [b for b in self.order if b not in stale_set]
 
         all_stats = {b: p.stats for b, p in self.procs.items()}
         active_pinned = {b for b in pinned if b in all_stats}
@@ -362,6 +386,7 @@ class SensingEngine:
             proximity=proximity,
             dwell=round(self.room.dwell, 1),
             n_links=len(active_stats) if active_pinned else len(sample.links),
+            n_aps=len({base_ap_id(b) for b in active_stats}),
             n_reliable=n_reliable,
             selected_count=len(active_pinned),
             calibrating=calibrating,
@@ -431,12 +456,20 @@ class SensingEngine:
         if is_anom:
             self._emit_event("anomaly", f"z={z:.1f} · {activity}", sample.ts)
 
-        payload = snap.to_dict()
-        for fn in listeners:
-            try:
-                fn(payload)
-            except Exception:
-                pass
+        should_push = (
+            (sample.ts - self._last_push) >= self._push_interval
+            or bool(transition)
+            or bool(crossed)
+            or bool(is_anom)
+        )
+        if should_push and listeners:
+            self._last_push = sample.ts
+            payload = snap.to_dict()
+            for fn in listeners:
+                try:
+                    fn(payload)
+                except Exception:
+                    pass
 
     def _emit_event(self, kind: str, detail: str, ts: float) -> None:
         ev = {"_event": kind, "detail": detail, "ts": ts}

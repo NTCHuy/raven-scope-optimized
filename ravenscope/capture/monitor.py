@@ -28,23 +28,37 @@ from .power import PowerSaveGuard, is_root
 
 ETH_P_ALL = 0x0003
 
-# Standard Radiotap field (alignment, size) for present bits 0..14
+# Standard Radiotap field (alignment, size) for present bits 0..28
 _RT_FIELDS: Dict[int, Tuple[int, int]] = {
-    0: (8, 8),   # TSFT
-    1: (1, 1),   # Flags
-    2: (1, 1),   # Rate
-    3: (2, 4),   # Channel (freq u16, flags u16)
-    4: (2, 2),   # FHSS
-    5: (1, 1),   # dBm Antenna Signal (s8)
-    6: (1, 1),   # dBm Antenna Noise (s8)
-    7: (2, 2),   # Lock Quality
-    8: (2, 2),   # TX Attenuation
-    9: (2, 2),   # dB TX Attenuation
-    10: (1, 1),  # dBm TX Power
-    11: (1, 1),  # Antenna index (u8)
-    12: (1, 1),  # dB Antenna Signal
-    13: (1, 1),  # dB Antenna Noise
-    14: (2, 2),  # RX Flags
+    0: (8, 8),    # TSFT
+    1: (1, 1),    # Flags
+    2: (1, 1),    # Rate
+    3: (2, 4),    # Channel (freq u16, flags u16)
+    4: (2, 2),    # FHSS
+    5: (1, 1),    # dBm Antenna Signal (s8)
+    6: (1, 1),    # dBm Antenna Noise (s8)
+    7: (2, 2),    # Lock Quality
+    8: (2, 2),    # TX Attenuation
+    9: (2, 2),    # dB TX Attenuation
+    10: (1, 1),   # dBm TX Power
+    11: (1, 1),   # Antenna index (u8)
+    12: (1, 1),   # dB Antenna Signal
+    13: (1, 1),   # dB Antenna Noise
+    14: (2, 2),   # RX Flags
+    15: (2, 2),   # TX Flags
+    16: (1, 1),   # RTS Retries
+    17: (1, 1),   # Data Retries
+    18: (4, 8),   # XChannel
+    19: (1, 3),   # MCS
+    20: (4, 8),   # A-MPDU Status
+    21: (2, 12),  # VHT
+    22: (8, 12),  # Timestamp
+    23: (2, 12),  # HE
+    24: (2, 12),  # HE-MU
+    25: (2, 6),   # HE-MU-other-user
+    26: (1, 1),   # 0-length PSDU
+    27: (2, 4),   # L-SIG
+    28: (4, 4),   # TLV
 }
 
 
@@ -106,14 +120,27 @@ def parse_radiotap_frame(raw: bytes) -> Optional[RadiotapFrame]:
     noise_dbm: Optional[float] = None
     freq_mhz = 0
 
+    in_vendor_ns = False
     for idx, word in enumerate(presents):
-        # Skip vendor/radiotap namespace marker words (bits 29/30)
-        for bit in range(15):
+        if idx > 6:
+            break
+        if in_vendor_ns:
+            # Vendor namespace resets only when Radiotap Namespace (bit 29) appears
+            if word & (1 << 29):
+                in_vendor_ns = False
+            continue
+        stop_parse = False
+        for bit in range(29):
             if not (word & (1 << bit)):
                 continue
-            align, size = _RT_FIELDS[bit]
+            spec = _RT_FIELDS.get(bit)
+            if spec is None:
+                stop_parse = True
+                break
+            align, size = spec
             off = _align(off, align)
             if off + size > rt_len:
+                stop_parse = True
                 break
             if bit == 3 and freq_mhz == 0:
                 freq_mhz = struct.unpack_from("<H", raw, off)[0]
@@ -126,8 +153,16 @@ def parse_radiotap_frame(raw: bytes) -> Optional[RadiotapFrame]:
                 if -120.0 <= val <= -40.0:
                     noise_dbm = val
             off += size
-        if idx > 4:
+        if stop_parse:
             break
+        if word & (1 << 30):
+            # Vendor Namespace: 2-byte aligned, 3-byte OUI + 1-byte subns + 2-byte skip_len
+            off = _align(off, 2)
+            if off + 6 > rt_len:
+                break
+            skip_len = struct.unpack_from("<H", raw, off + 4)[0]
+            off += 6 + skip_len
+            in_vendor_ns = True
 
     if not signals:
         return None
@@ -140,9 +175,24 @@ def parse_radiotap_frame(raw: bytes) -> Optional[RadiotapFrame]:
     ftype = (fc >> 2) & 0x3
     fsub = (fc >> 4) & 0xF
 
-    # addr2 = transmitter address (TA), addr3 = BSSID for beacons/probes
+    # Keep only AP-originated frames so randomized client MACs do not pollute _aps.
     ta = _mac_str(mac[10:16])
-    bssid = _mac_str(mac[16:22]) if ftype == 0 else ta
+    addr3 = _mac_str(mac[16:22])
+    if ftype == 0:
+        # Management: Beacon (8), Probe Response (5), or AP-transmitted (TA == BSSID)
+        if fsub not in (5, 8) and ta != addr3:
+            return None
+        bssid = addr3
+    elif ftype == 2:
+        # Data: accept only FromDS=1, ToDS=0 (AP -> station), where addr2 is BSSID
+        to_ds = (fc >> 8) & 1
+        from_ds = (fc >> 9) & 1
+        if not (from_ds == 1 and to_ds == 0):
+            return None
+        bssid = ta
+    else:
+        return None
+
     if bssid == "ff:ff:ff:ff:ff:ff" or bssid == "00:00:00:00:00:00":
         return None
 

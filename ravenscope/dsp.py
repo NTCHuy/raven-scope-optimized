@@ -68,6 +68,36 @@ def _pearson(xs: Sequence[float], ys: Sequence[float]) -> float:
     return max(-1.0, min(1.0, num / den)) if den > 1e-9 else 0.0
 
 
+def _resample_uniform(
+    points: Sequence[Tuple[float, float]], fs: float, max_points: int = 1024
+) -> List[float]:
+    """Linearly resample unevenly spaced (ts, value) pairs onto a uniform grid."""
+    n = len(points)
+    if n < 2 or fs <= 0.0:
+        return [v for _, v in points]
+    t0 = points[0][0]
+    t1 = points[-1][0]
+    span = t1 - t0
+    if span <= 1e-6:
+        return [v for _, v in points]
+    count = min(max_points, max(8, int(round(span * fs)) + 1))
+    dt = span / (count - 1)
+    out: List[float] = []
+    idx = 0
+    for k in range(count):
+        tk = t0 + k * dt
+        while idx + 2 < n and points[idx + 1][0] < tk:
+            idx += 1
+        ta, va = points[idx]
+        tb, vb = points[idx + 1]
+        if tb > ta:
+            frac = max(0.0, min(1.0, (tk - ta) / (tb - ta)))
+            out.append(va + frac * (vb - va))
+        else:
+            out.append(vb)
+    return out
+
+
 def _goertzel_power(samples: Sequence[float], fs: float, freq_hz: float) -> float:
     """Hann-windowed Goertzel power spectral density estimate at `freq_hz`."""
     n = len(samples)
@@ -201,6 +231,14 @@ class LinkProcessor:
     ) -> LinkStats:
         s = self.stats
         s.last_rssi = rssi
+
+        # Do not feed repeated stale driver frames into Hampel/Kalman/baseline,
+        # which would otherwise collapse Kalman variance and flatten despiking.
+        if stale_frame and self._init and len(self.detrended) >= 6:
+            if ts is not None:
+                self._last_ts = ts
+            return s
+
         s.samples += 1
 
         dt = 0.05
@@ -224,9 +262,8 @@ class LinkProcessor:
 
         residual = smooth - s.baseline
 
-        if not stale_frame or len(self.detrended) < 6:
-            self.detrended.append((now, residual))
-            self.trend_buf.append((now, smooth))
+        self.detrended.append((now, residual))
+        self.trend_buf.append((now, smooth))
 
         cutoff = now - self.window_s
         while len(self.detrended) > 12 and self.detrended[0][0] < cutoff:
@@ -491,7 +528,7 @@ class TripwireCrossingDetector:
         self._in_dip: bool = False
         self._dip_start_ts: float = 0.0
         self._peak_dip_db: float = 0.0
-        self._last_trigger_ts: float = 0.0
+        self._last_trigger_ts: float = -1e9
 
     def reset(self) -> None:
         self.count = 0
@@ -599,9 +636,10 @@ class SpectralAnalyzer:
         nyq = 0.45 * fs
 
         short_cut = ts - 4.5
-        short_vals = [v for t, v in self.buf if t >= short_cut]
-        if len(short_vals) < 16:
-            short_vals = [v for _, v in self.buf]
+        short_pts = [(t, v) for t, v in self.buf if t >= short_cut]
+        if len(short_pts) < 16:
+            short_pts = list(self.buf)
+        short_vals = _resample_uniform(short_pts, fs)
 
         # 24-bin live spectrum from 0.20 Hz up to min(18.0, nyq) Hz
         f_hi = min(18.0, nyq)
@@ -626,7 +664,7 @@ class SpectralAnalyzer:
             tot = sum(_goertzel_power(vals, fs, lo + k * step) for k in range(pts))
             return math.sqrt(tot)
 
-        long_vals = [v for _, v in self.buf]
+        long_vals = _resample_uniform(list(self.buf), fs)
         b_sway = _band_amp(0.20, 0.70, long_vals) if span >= 5.0 else 0.0
         b_posture = _band_amp(0.70, 1.50, short_vals)
         b_walk = _band_amp(1.50, 4.50, short_vals)

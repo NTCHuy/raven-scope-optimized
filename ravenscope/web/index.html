@@ -471,7 +471,7 @@ function applySnap(d){
   cm.classList.toggle('live', !!d.mimo_available); cm.classList.toggle('lock', !d.mimo_available);
 
   const secs=d.sectors||[0,0,0]; const names=['left','center','right'];
-  const dirOK=(d.n_reliable||d.n_links||0)>=2;
+  const dirOK=(d.n_aps!=null?d.n_aps:(d.n_reliable||d.n_links||0))>=2;
   const dc=$('#cap-dir');
   dc.classList.toggle('live', dirOK); dc.classList.toggle('lock', !dirOK);
   $('#cap-dir-txt').textContent = dirOK ? 'Direction' : 'Direction · ≥2 APs';
@@ -482,21 +482,36 @@ function applySnap(d){
   const sc=d.selected_count||0;
   $('#web-lbl').textContent=sc?`web ${sc} · RSSI · ΔDC`:'all · RSSI · ΔDC';
   $('#btn-wclr').style.display=sc?'inline-block':'none';
-  const wrap=$('#links'); wrap.innerHTML='';
+  const wrap=$('#links');
+  const existing=new Map();
+  wrap.querySelectorAll('.link').forEach(el=>existing.set(el.dataset.bssid, el));
   const dupCounts={};
-  (d.links||[]).forEach(lk=>{ const n=(lk.ssid||'').trim(); if(n) dupCounts[n]=(dupCounts[n]||0)+1; });
-  (d.links||[]).forEach(lk=>{ const row=document.createElement('div');
+  const items=d.links||[];
+  items.forEach(lk=>{ const n=(lk.ssid||'').trim(); if(n) dupCounts[n]=(dupCounts[n]||0)+1; });
+  const seen=new Set();
+  items.forEach((lk, idx)=>{
+    seen.add(lk.bssid);
+    let row=existing.get(lk.bssid);
+    if(!row){
+      row=document.createElement('div');
+      row.dataset.bssid=lk.bssid;
+      row.innerHTML='<span class="pin-dot"></span><div class="nm"></div><div class="spark"><i></i></div><div class="dc"></div><div class="rssi"></div>';
+    }
     const cls=['link'];
     if(lk.selected) cls.push('pin');
     else if(sc>0) cls.push('dim');
     if(!lk.reliable) cls.push('dead');
-    row.className=cls.join(' ');
-    row.dataset.bssid=lk.bssid;
-    row.innerHTML=`<span class="pin-dot"></span><div class="nm">${linkName(lk, dupCounts)}</div>
-      <div class="spark"><i style="width:${Math.min(100,(lk.energy||0)*100)}%"></i></div>
-      <div class="dc">Δ${(lk.dc_shift||0).toFixed(1)}</div>
-      <div class="rssi">${lk.rssi} dBm</div>`;
-    wrap.appendChild(row); });
+    const clsStr=cls.join(' ');
+    if(row.className!==clsStr) row.className=clsStr;
+    const nmHtml=linkName(lk, dupCounts);
+    const nmEl=row.children[1];
+    if(nmEl.innerHTML!==nmHtml) nmEl.innerHTML=nmHtml;
+    row.children[2].firstChild.style.width=Math.min(100,(lk.energy||0)*100)+'%';
+    row.children[3].textContent=`Δ${(lk.dc_shift||0).toFixed(1)}`;
+    row.children[4].textContent=`${lk.rssi} dBm`;
+    if(wrap.children[idx]!==row) wrap.insertBefore(row, wrap.children[idx]||null);
+  });
+  existing.forEach((el, bssid)=>{ if(!seen.has(bssid)) el.remove(); });
 }
 
 function addEvent(ev){
@@ -518,11 +533,13 @@ function renderHeat(occ){
     c.title=`${i}:00 — ${(occ[i]||0).toFixed(2)}`; box.appendChild(c); }
 }
 
-async function loadHistory(){
+async function loadHistory(initial=false){
   try{ const r=await fetch('/api/history'); const j=await r.json();
     if(j.occupancy) renderHeat(j.occupancy);
-    (j.events||[]).slice().reverse().forEach(e=>addEvent({_event:e.kind,detail:e.detail,ts:e.ts}));
-    (j.samples||[]).slice(-N).forEach(s=>{ buf[head]=s.energy; zbuf[head]=s.z||0; head=(head+1)%N; });
+    if(initial){
+      (j.events||[]).slice().reverse().forEach(e=>addEvent({_event:e.kind,detail:e.detail,ts:e.ts}));
+      (j.samples||[]).slice(-N).forEach(s=>{ buf[head]=s.energy; zbuf[head]=s.z||0; head=(head+1)%N; });
+    }
   }catch(e){}
 }
 
@@ -541,7 +558,7 @@ function connect(){
   es.onerror=()=>{ $('#led').classList.add('off'); };
 }
 renderHeat(new Array(24).fill(0));
-loadHistory(); connect(); setInterval(loadHistory, 30000);
+loadHistory(true); connect(); setInterval(()=>loadHistory(false), 30000);
 </script>
 </body>
 </html>

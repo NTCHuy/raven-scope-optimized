@@ -16,6 +16,11 @@ from typing import Dict, List, Tuple
 from .dsp import LinkStats
 
 
+def base_ap_id(bssid: str) -> str:
+    """Strip `#antN` suffix so MIMO chains map to their parent physical AP."""
+    return bssid.split("#ant", 1)[0]
+
+
 def fuse_energy(
     links: Dict[str, LinkStats],
     mimo_energy: float = 0.0,
@@ -30,14 +35,24 @@ def fuse_energy(
         return min(1.0, max(mimo_energy, 0.25 * phy_turbulence)), 0, 0.0, 0.0
 
     pool = [s for s in eligible if s.reliable] or eligible
-    energies = sorted((s.energy for s in pool), reverse=True)
-    peak_link = energies[0]
 
-    # Cross-link simultaneous perturbation reinforcement: when 2+ independent
-    # links move together, confidence is higher than single-link RF jitter.
+    # Group by physical AP so MIMO chains (#ant0/#ant1) of one AP do not
+    # double-count as independent access points for multi_bonus.
+    ap_energies_map: Dict[str, float] = {}
+    for s in pool:
+        ap = base_ap_id(s.bssid)
+        prev = ap_energies_map.get(ap)
+        if prev is None or s.energy > prev:
+            ap_energies_map[ap] = s.energy
+
+    ap_energies = sorted(ap_energies_map.values(), reverse=True)
+    peak_link = ap_energies[0]
+
+    # Cross-AP simultaneous perturbation reinforcement: when 2+ distinct
+    # physical APs move together, confidence is higher than single-link jitter.
     multi_bonus = 0.0
-    if len(energies) >= 2 and energies[1] > 0.12:
-        multi_bonus = min(0.12, 0.25 * energies[1])
+    if len(ap_energies) >= 2 and ap_energies[1] > 0.12:
+        multi_bonus = min(0.12, 0.25 * ap_energies[1])
 
     # MIMO differential cancels common-mode AP power/AGC jumps; let it drive
     # or reinforce detection when it sees a crisp spatial perturbation.
